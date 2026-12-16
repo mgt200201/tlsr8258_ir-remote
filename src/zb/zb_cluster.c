@@ -1,0 +1,409 @@
+#include "tl_common.h"
+#include "zcl_include.h"
+#include "hvac/zcl_thermostat.h"
+#include "app_main.h"
+#include "svc/svc_ir.h"
+#include "zb_cluster.h"
+#include "zb_network.h"
+
+#define APP_ENDPOINT 1
+#define COORDINATOR_ENDPOINT 1
+#define BUTTON_IDENTIFY_SEC 5
+#define IR_CONFIG_CLUSTER 0xFC12
+#define IR_ATTR_TEMPERATURE 0x1000
+#define IR_ATTR_MODE 0x1001
+#define IR_ATTR_FAN 0x1002
+#define IR_ATTR_SWING 0x1003
+#define IR_ATTR_TX_STATUS 0x1004
+#define THERMOSTAT_MODE_OFF 0x00
+#define THERMOSTAT_MODE_COOL 0x03
+#define THERMOSTAT_MIN_COOL 1600
+#define THERMOSTAT_MAX_COOL 3100
+
+#if BATTERY_FULL_MV <= BATTERY_EMPTY_MV
+#error Battery voltage limits are out of order
+#endif
+
+static u8 currentPosition;
+static u8 acTemperature, acMode, acFan, acSwing, txStatus;
+static s16 coolingSetpoint;
+static u8 systemMode;
+static const s16 localTemperature = -32768; /* ZCL unknown value. */
+static const s16 minCoolingSetpoint = THERMOSTAT_MIN_COOL;
+static const s16 maxCoolingSetpoint = THERMOSTAT_MAX_COOL;
+static const u8 controlSequence = 0x00; /* Cooling only on the standard interface. */
+static u8 batteryVoltage = 0xff;
+static u8 batteryPercentage = 0xff;
+static u16 identifyTime;
+static ev_timer_event_t *identifyTimer;
+static u8 reportAttempts;
+static ev_timer_event_t *reportTimer;
+
+static const u16 serverClusters[] = {
+    ZCL_CLUSTER_GEN_BASIC, ZCL_CLUSTER_GEN_IDENTIFY, ZCL_CLUSTER_GEN_ON_OFF, ZCL_CLUSTER_GEN_POWER_CFG,
+    ZCL_CLUSTER_HAVC_THERMOSTAT, IR_CONFIG_CLUSTER,
+};
+static const u16 clientClusters[] = {ZCL_CLUSTER_GEN_IDENTIFY, ZCL_CLUSTER_OTA};
+
+static af_simple_descriptor_t endpoint = {
+    HA_PROFILE_ID, HA_DEV_THERMOSTAT, APP_ENDPOINT, 1, 0,
+    sizeof(serverClusters) / sizeof(serverClusters[0]), sizeof(clientClusters) / sizeof(clientClusters[0]),
+    (u16 *)serverClusters, (u16 *)clientClusters,
+};
+
+static u8 zclVersion = 3;
+static u8 powerSource = POWER_SOURCE_BATTERY;
+static const u8 manufacturer[] = ZCL_BASIC_MFG_NAME;
+static const u8 model[] = ZCL_BASIC_MODEL_ID;
+static const u8 firmwareVersion[] = ZCL_BASIC_SW_BUILD_ID;
+static u16 clusterRevision = 1;
+
+static const zclAttrInfo_t basicAttrs[] = {
+    {ZCL_ATTRID_BASIC_ZCL_VER, ZCL_DATA_TYPE_UINT8, ACCESS_CONTROL_READ, &zclVersion},
+    {ZCL_ATTRID_BASIC_MFR_NAME, ZCL_DATA_TYPE_CHAR_STR, ACCESS_CONTROL_READ, (u8 *)manufacturer},
+    {ZCL_ATTRID_BASIC_MODEL_ID, ZCL_DATA_TYPE_CHAR_STR, ACCESS_CONTROL_READ, (u8 *)model},
+    {ZCL_ATTRID_BASIC_POWER_SOURCE, ZCL_DATA_TYPE_ENUM8, ACCESS_CONTROL_READ, &powerSource},
+    {ZCL_ATTRID_BASIC_SW_BUILD_ID, ZCL_DATA_TYPE_CHAR_STR, ACCESS_CONTROL_READ, (u8 *)firmwareVersion},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+
+static const zclAttrInfo_t identifyAttrs[] = {
+    {ZCL_ATTRID_IDENTIFY_TIME, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ | ACCESS_CONTROL_WRITE, (u8 *)&identifyTime},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+
+static const zclAttrInfo_t switchAttrs[] = {
+    {ZCL_ATTRID_ONOFF, ZCL_DATA_TYPE_BOOLEAN, ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, &currentPosition},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+
+static const zclAttrInfo_t batteryAttrs[] = {
+    {ZCL_ATTRID_BATTERY_VOLTAGE, ZCL_DATA_TYPE_UINT8, ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, &batteryVoltage},
+    {ZCL_ATTRID_BATTERY_PERCENTAGE_REMAINING, ZCL_DATA_TYPE_UINT8, ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, &batteryPercentage},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+
+static u8 thermostat_system_mode(const ir_ac_state_t *state)
+{
+    if (!state->power) return THERMOSTAT_MODE_OFF;
+    /* Legacy commands can select additional modes. Translate TCL to ZCL enums. */
+    switch (state->mode) {
+    case 1: return 0x04; /* Heat */
+    case 2: return 0x08; /* Dry */
+    case 7: return 0x07; /* Fan only */
+    case 8: return 0x01; /* Auto */
+    default: return THERMOSTAT_MODE_COOL;
+    }
+}
+
+static void sync_ac_state(void)
+{
+    const ir_ac_state_t *s = svc_ir_state();
+    acTemperature = s->temperature; acMode = s->mode;
+    acFan = s->fan; acSwing = s->swing; txStatus = svc_ir_status();
+    coolingSetpoint = s->temperature * 100;
+    systemMode = thermostat_system_mode(s);
+}
+#define AC_RW (ACCESS_CONTROL_READ | ACCESS_CONTROL_WRITE | ACCESS_CONTROL_REPORTABLE)
+static const zclAttrInfo_t thermostatAttrs[] = {
+    {ZCL_ATTRID_HVAC_THERMOSTAT_LOCAL_TEMPERATURE, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&localTemperature},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MIN_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MAX_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT, ZCL_DATA_TYPE_INT16, AC_RW, (u8 *)&coolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_MIN_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_MAX_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_CTRL_SEQUENCE_OF_OPERATION, ZCL_DATA_TYPE_ENUM8, ACCESS_CONTROL_READ, (u8 *)&controlSequence},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE, ZCL_DATA_TYPE_ENUM8, AC_RW, &systemMode},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+
+static status_t write_thermostat(const zclWriteRec_t *records, u8 count)
+{
+    if (!count) return ZCL_STA_MALFORMED_COMMAND;
+    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy())
+        return ZCL_STA_ACTION_DENIED;
+
+    ir_ac_state_t next = *svc_ir_state();
+    bool writeMode = FALSE;
+    for (u8 i = 0; i < count; i++) {
+        const zclWriteRec_t *record = &records[i];
+        switch (record->attrID) {
+        case ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT: {
+            if (record->dataType != ZCL_DATA_TYPE_INT16) return ZCL_STA_INVALID_DATA_TYPE;
+            u16 value = BUILD_U16(record->attrData[0], record->attrData[1]);
+            if (value < THERMOSTAT_MIN_COOL || value > THERMOSTAT_MAX_COOL || value % 100)
+                return ZCL_STA_INVALID_VALUE;
+            next.temperature = value / 100;
+            break;
+        }
+        case ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE: {
+            if (record->dataType != ZCL_DATA_TYPE_ENUM8) return ZCL_STA_INVALID_DATA_TYPE;
+            u8 mode = record->attrData[0];
+            if (mode != THERMOSTAT_MODE_OFF && mode != THERMOSTAT_MODE_COOL)
+                return ZCL_STA_INVALID_VALUE;
+            next.power = mode == THERMOSTAT_MODE_COOL;
+            if (next.power) next.mode = 3; /* TCL112AC cooling mode. */
+            writeMode = TRUE;
+            break;
+        }
+        default:
+            return ZCL_STA_UNSUPPORTED_ATTRIBUTE;
+        }
+    }
+    if (writeMode) return svc_ir_apply(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
+    if (!svc_ir_set_temperature(next.temperature)) return ZCL_STA_FAILURE;
+    if (!next.power) {
+        sync_ac_state();
+        zb_cluster_report_position();
+    }
+    return ZCL_STA_SUCCESS;
+}
+
+static const zclAttrInfo_t irConfigAttrs[] = {
+    {IR_ATTR_TEMPERATURE, ZCL_DATA_TYPE_UINT8, AC_RW, &acTemperature},
+    {IR_ATTR_MODE, ZCL_DATA_TYPE_UINT8, AC_RW, &acMode},
+    {IR_ATTR_FAN, ZCL_DATA_TYPE_UINT8, AC_RW, &acFan},
+    {IR_ATTR_SWING, ZCL_DATA_TYPE_UINT8, AC_RW, &acSwing},
+    {IR_ATTR_TX_STATUS, ZCL_DATA_TYPE_UINT8, ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, &txStatus},
+    {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
+};
+static status_t write_ir_config(const zclWriteRec_t *records, u8 count)
+{
+    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy())
+        return ZCL_STA_ACTION_DENIED;
+    ir_ac_state_t next = *svc_ir_state();
+    for (u8 i = 0; i < count; i++) {
+        if (records[i].dataType != ZCL_DATA_TYPE_UINT8) return ZCL_STA_INVALID_DATA_TYPE;
+        u8 value = records[i].attrData[0];
+        switch (records[i].attrID) {
+        case IR_ATTR_TEMPERATURE: next.temperature = value; break;
+        case IR_ATTR_MODE: next.mode = value; break;
+        case IR_ATTR_FAN: next.fan = value; break;
+        case IR_ATTR_SWING: next.swing = value; break;
+        default: return ZCL_STA_UNSUPPORTED_ATTRIBUTE;
+        }
+    }
+    if (!ir_tcl_valid(&next)) return ZCL_STA_INVALID_VALUE;
+    return svc_ir_apply(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
+}
+
+static void coordinator_destination(epInfo_t *destination)
+{
+    memset(destination, 0, sizeof(*destination));
+    destination->dstAddrMode = APS_SHORT_DSTADDR_WITHEP;
+    destination->dstAddr.shortAddr = 0x0000;
+    destination->dstEp = COORDINATOR_ENDPOINT;
+    destination->profileId = HA_PROFILE_ID;
+}
+
+bool zb_cluster_report_battery(u16 millivolts)
+{
+    /* ZCL voltage is in 100 mV units and percentage is in 0.5% units. */
+    batteryVoltage = (millivolts + 50u) / 100u;
+    u16 boundedMv = millivolts;
+    if (boundedMv < BATTERY_EMPTY_MV) {
+        boundedMv = BATTERY_EMPTY_MV;
+    } else if (boundedMv > BATTERY_FULL_MV) {
+        boundedMv = BATTERY_FULL_MV;
+    }
+    batteryPercentage = (boundedMv - BATTERY_EMPTY_MV) * 200u / (BATTERY_FULL_MV - BATTERY_EMPTY_MV);
+
+    u8 payload[] = {
+        LO_UINT16(ZCL_ATTRID_BATTERY_VOLTAGE), HI_UINT16(ZCL_ATTRID_BATTERY_VOLTAGE), ZCL_DATA_TYPE_UINT8, batteryVoltage,
+        LO_UINT16(ZCL_ATTRID_BATTERY_PERCENTAGE_REMAINING), HI_UINT16(ZCL_ATTRID_BATTERY_PERCENTAGE_REMAINING),
+        ZCL_DATA_TYPE_UINT8, batteryPercentage,
+    };
+    epInfo_t destination;
+    coordinator_destination(&destination);
+    return zcl_sendCmd(APP_ENDPOINT, &destination, ZCL_CLUSTER_GEN_POWER_CFG, ZCL_CMD_REPORT, FALSE,
+        ZCL_FRAME_SERVER_CLIENT_DIR, TRUE, MANUFACTURER_CODE_NONE, ZCL_SEQ_NUM, sizeof(payload), payload) == ZCL_STA_SUCCESS;
+}
+
+static void report_ac_config(epInfo_t *destination)
+{
+    sync_ac_state();
+    u8 payload[20];
+    const u8 values[] = {acTemperature, acMode, acFan, acSwing, txStatus};
+    for (u8 i = 0; i < 5; i++) {
+        payload[i*4] = i;
+        payload[i*4+1] = 0x10;
+        payload[i*4+2] = ZCL_DATA_TYPE_UINT8;
+        payload[i*4+3] = values[i];
+    }
+    zcl_sendCmd(APP_ENDPOINT,destination,IR_CONFIG_CLUSTER,ZCL_CMD_REPORT,FALSE,
+        ZCL_FRAME_SERVER_CLIENT_DIR,TRUE,MANUFACTURER_CODE_TELINK,ZCL_SEQ_NUM,sizeof(payload),payload);
+}
+
+static status_t report_thermostat(epInfo_t *destination)
+{
+    u8 payload[] = {
+        LO_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT),
+        HI_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT),
+        ZCL_DATA_TYPE_INT16, LO_UINT16(coolingSetpoint), HI_UINT16(coolingSetpoint),
+        LO_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE),
+        HI_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE),
+        ZCL_DATA_TYPE_ENUM8, systemMode,
+    };
+    return zcl_sendCmd(APP_ENDPOINT, destination, ZCL_CLUSTER_HAVC_THERMOSTAT, ZCL_CMD_REPORT, FALSE,
+        ZCL_FRAME_SERVER_CLIENT_DIR, TRUE, MANUFACTURER_CODE_NONE, ZCL_SEQ_NUM, sizeof(payload), payload);
+}
+
+static int32_t report_position(void *arg)
+{
+    (void)arg;
+    if (!zb_isDeviceJoinedNwk() || zb_network_is_resetting()) {
+        reportTimer = NULL;
+        return -1;
+    }
+
+    epInfo_t destination;
+    coordinator_destination(&destination);
+    destination.txOptions |= APS_TX_OPT_ACK_TX;
+
+    sync_ac_state();
+    status_t thermostatStatus = report_thermostat(&destination);
+    status_t status = zcl_sendReportCmd(APP_ENDPOINT, &destination, TRUE, ZCL_FRAME_SERVER_CLIENT_DIR,
+        ZCL_CLUSTER_GEN_ON_OFF, ZCL_ATTRID_ONOFF, ZCL_DATA_TYPE_BOOLEAN, &currentPosition);
+    if ((thermostatStatus != ZCL_STA_SUCCESS || status != ZCL_STA_SUCCESS) && ++reportAttempts < 3) {
+        return 250;
+    }
+    report_ac_config(&destination);
+    reportTimer = NULL;
+    return -1;
+}
+
+void zb_cluster_report_position(void)
+{
+    if (zb_isDeviceJoinedNwk() && !reportTimer) {
+        reportAttempts = 0;
+        reportTimer = TL_ZB_TIMER_SCHEDULE(report_position, NULL, 30);
+    }
+}
+
+void zb_cluster_send_identify(void)
+{
+    if (!zb_isDeviceJoinedNwk() || zb_network_is_resetting()) {
+        return;
+    }
+
+    epInfo_t destination;
+    coordinator_destination(&destination);
+
+    zcl_identify_identifyCmd(APP_ENDPOINT, &destination, FALSE, BUTTON_IDENTIFY_SEC, 0);
+}
+
+static int32_t identify_countdown(void *arg)
+{
+    (void)arg;
+    if (identifyTime) {
+        --identifyTime;
+    }
+    if (identifyTime) {
+        return 0;
+    }
+    identifyTimer = NULL;
+    app_refresh_led();
+    return -1;
+}
+
+static void sync_identify_timer(void)
+{
+    if (!identifyTime && identifyTimer) {
+        TL_ZB_TIMER_CANCEL(&identifyTimer);
+        identifyTimer = NULL;
+    } else if (identifyTime && !identifyTimer && !zb_network_is_resetting()) {
+        identifyTimer = TL_ZB_TIMER_SCHEDULE(identify_countdown, NULL, 1000);
+        if (!identifyTimer) {
+            identifyTime = 0;
+        }
+    }
+    app_refresh_led();
+}
+
+static status_t identify_command(zclIncomingAddrInfo_t *address, u8 command, void *payload)
+{
+    if (address->dirCluster != ZCL_FRAME_CLIENT_SERVER_DIR) {
+        return ZCL_STA_UNSUP_CLUSTER_COMMAND;
+    }
+    if (command == ZCL_CMD_IDENTIFY) {
+        identifyTime = ((zcl_identify_cmdPayload_t *)payload)->identify.identifyTime;
+        if (identifyTimer) {
+            TL_ZB_TIMER_CANCEL(&identifyTimer);
+            identifyTimer = NULL;
+        }
+        sync_identify_timer();
+        return ZCL_STA_SUCCESS;
+    }
+    return command == ZCL_CMD_IDENTIFY_QUERY ? ZCL_STA_SUCCESS : ZCL_STA_UNSUP_CLUSTER_COMMAND;
+}
+
+static status_t switch_command(zclIncoming_t *command)
+{
+    if (command->addrInfo.dirCluster != ZCL_FRAME_CLIENT_SERVER_DIR) {
+        return ZCL_STA_UNSUP_CLUSTER_COMMAND;
+    }
+    if (command->dataLen != 0) {
+        return ZCL_STA_MALFORMED_COMMAND;
+    }
+    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy()) {
+        return ZCL_STA_ACTION_DENIED;
+    }
+    switch (command->hdr.cmd) {
+    case ZCL_CMD_ONOFF_OFF:
+        app_ir_command(APP_IR_OFF);
+        return ZCL_STA_SUCCESS;
+    case ZCL_CMD_ONOFF_ON:
+        app_ir_command(APP_IR_ON);
+        return ZCL_STA_SUCCESS;
+    case ZCL_CMD_ONOFF_TOGGLE:
+        app_ir_command(APP_IR_TOGGLE);
+        return ZCL_STA_SUCCESS;
+    default:
+        return ZCL_STA_UNSUP_CLUSTER_COMMAND;
+    }
+}
+
+af_simple_descriptor_t *zb_cluster_init(u8 initialPosition)
+{
+    currentPosition = initialPosition;
+    sync_ac_state();
+    af_powerDescPowerModeUpdate(POWER_MODE_RECEIVER_COMES_PERIODICALLY);
+    zcl_init(NULL);
+    af_endpointRegister(APP_ENDPOINT, &endpoint, zcl_rx_handler, NULL);
+    zcl_reportingTabInit();
+    zcl_basic_register(APP_ENDPOINT, MANUFACTURER_CODE_NONE, sizeof(basicAttrs) / sizeof(basicAttrs[0]), basicAttrs, NULL);
+    zcl_identify_register(APP_ENDPOINT, MANUFACTURER_CODE_NONE, sizeof(identifyAttrs) / sizeof(identifyAttrs[0]), identifyAttrs, identify_command);
+    zcl_powerCfg_register(APP_ENDPOINT, MANUFACTURER_CODE_NONE, sizeof(batteryAttrs) / sizeof(batteryAttrs[0]), batteryAttrs, NULL);
+    zcl_registerCluster(APP_ENDPOINT, ZCL_CLUSTER_GEN_ON_OFF, MANUFACTURER_CODE_NONE,
+        sizeof(switchAttrs) / sizeof(switchAttrs[0]), switchAttrs, switch_command, NULL);
+    if (zcl_registerCluster(APP_ENDPOINT, ZCL_CLUSTER_HAVC_THERMOSTAT, MANUFACTURER_CODE_NONE,
+            sizeof(thermostatAttrs) / sizeof(thermostatAttrs[0]), thermostatAttrs, NULL, NULL) == ZCL_STA_SUCCESS) {
+        zcl_findCluster(APP_ENDPOINT, ZCL_CLUSTER_HAVC_THERMOSTAT)->attrWriteHandler = write_thermostat;
+    }
+    if (zcl_registerCluster(APP_ENDPOINT, IR_CONFIG_CLUSTER, MANUFACTURER_CODE_TELINK,
+            sizeof(irConfigAttrs) / sizeof(irConfigAttrs[0]), irConfigAttrs, NULL, NULL) == ZCL_STA_SUCCESS) {
+        zcl_findCluster(APP_ENDPOINT, IR_CONFIG_CLUSTER)->attrWriteHandler = write_ir_config;
+    }
+
+    return &endpoint;
+}
+
+void zb_cluster_poll(void)
+{
+    sync_ac_state();
+    /* Also observes direct writes to the Identify Time attribute. */
+    if ((identifyTime != 0) != (identifyTimer != NULL)) {
+        sync_identify_timer();
+    }
+}
+
+bool zb_cluster_is_identifying(void)
+{
+    return identifyTime != 0;
+}
+
+void zb_cluster_set_position(u8 position)
+{
+    currentPosition = position;
+    zb_cluster_report_position();
+}
