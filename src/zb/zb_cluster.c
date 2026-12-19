@@ -16,7 +16,17 @@
 #define IR_ATTR_SWING 0x1003
 #define IR_ATTR_TX_STATUS 0x1004
 #define THERMOSTAT_MODE_OFF 0x00
+#define THERMOSTAT_MODE_AUTO 0x01
 #define THERMOSTAT_MODE_COOL 0x03
+#define THERMOSTAT_MODE_HEAT 0x04
+#define THERMOSTAT_MODE_FAN_ONLY 0x07
+#define THERMOSTAT_MODE_DRY 0x08
+#define THERMOSTAT_AC_MODE_HEAT 1
+#define THERMOSTAT_AC_MODE_DRY 2
+#define THERMOSTAT_AC_MODE_COOL 3
+#define THERMOSTAT_AC_MODE_FAN_ONLY 7
+#define THERMOSTAT_AC_MODE_AUTO 8
+#define THERMOSTAT_CONTROL_SEQ_HEAT_COOL 0x04
 #define THERMOSTAT_MIN_COOL 1600
 #define THERMOSTAT_MAX_COOL 3100
 
@@ -31,7 +41,7 @@ static u8 systemMode;
 static const s16 localTemperature = -32768; /* ZCL unknown value. */
 static const s16 minCoolingSetpoint = THERMOSTAT_MIN_COOL;
 static const s16 maxCoolingSetpoint = THERMOSTAT_MAX_COOL;
-static const u8 controlSequence = 0x00; /* Cooling only on the standard interface. */
+static const u8 controlSequence = THERMOSTAT_CONTROL_SEQ_HEAT_COOL;
 static u8 batteryVoltage = 0xff;
 static u8 batteryPercentage = 0xff;
 static u16 identifyTime;
@@ -86,12 +96,12 @@ static const zclAttrInfo_t batteryAttrs[] = {
 static u8 thermostat_system_mode(const ir_ac_state_t *state)
 {
     if (!state->power) return THERMOSTAT_MODE_OFF;
-    /* Legacy commands can select additional modes. Translate TCL to ZCL enums. */
+    /* Translate TCL AC modes to standard ZCL enums. */
     switch (state->mode) {
-    case 1: return 0x04; /* Heat */
-    case 2: return 0x08; /* Dry */
-    case 7: return 0x07; /* Fan only */
-    case 8: return 0x01; /* Auto */
+    case THERMOSTAT_AC_MODE_HEAT: return THERMOSTAT_MODE_HEAT;
+    case THERMOSTAT_AC_MODE_DRY: return THERMOSTAT_MODE_DRY;
+    case THERMOSTAT_AC_MODE_FAN_ONLY: return THERMOSTAT_MODE_FAN_ONLY;
+    case THERMOSTAT_AC_MODE_AUTO: return THERMOSTAT_MODE_AUTO;
     default: return THERMOSTAT_MODE_COOL;
     }
 }
@@ -107,9 +117,14 @@ static void sync_ac_state(void)
 #define AC_RW (ACCESS_CONTROL_READ | ACCESS_CONTROL_WRITE | ACCESS_CONTROL_REPORTABLE)
 static const zclAttrInfo_t thermostatAttrs[] = {
     {ZCL_ATTRID_HVAC_THERMOSTAT_LOCAL_TEMPERATURE, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&localTemperature},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MIN_HEAT_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MAX_HEAT_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MIN_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_ABS_MAX_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT, ZCL_DATA_TYPE_INT16, AC_RW, (u8 *)&coolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_HEATING_SETPOINT, ZCL_DATA_TYPE_INT16, AC_RW, (u8 *)&coolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_MIN_HEAT_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
+    {ZCL_ATTRID_HVAC_THERMOSTAT_MAX_HEAT_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_MIN_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&minCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_MAX_COOL_SETPOINT_LIMIT, ZCL_DATA_TYPE_INT16, ACCESS_CONTROL_READ, (u8 *)&maxCoolingSetpoint},
     {ZCL_ATTRID_HVAC_THERMOSTAT_CTRL_SEQUENCE_OF_OPERATION, ZCL_DATA_TYPE_ENUM8, ACCESS_CONTROL_READ, (u8 *)&controlSequence},
@@ -120,29 +135,35 @@ static const zclAttrInfo_t thermostatAttrs[] = {
 static status_t write_thermostat(const zclWriteRec_t *records, u8 count)
 {
     if (!count) return ZCL_STA_MALFORMED_COMMAND;
-    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy())
+    if (zb_network_is_resetting() || zb_network_ota_active())
         return ZCL_STA_ACTION_DENIED;
 
-    ir_ac_state_t next = *svc_ir_state();
+    ir_ac_state_t next = *svc_ir_working_state();
     bool writeMode = FALSE;
     for (u8 i = 0; i < count; i++) {
         const zclWriteRec_t *record = &records[i];
         switch (record->attrID) {
-        case ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT: {
+        case ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT:
+        case ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_HEATING_SETPOINT: {
             if (record->dataType != ZCL_DATA_TYPE_INT16) return ZCL_STA_INVALID_DATA_TYPE;
             u16 value = BUILD_U16(record->attrData[0], record->attrData[1]);
-            if (value < THERMOSTAT_MIN_COOL || value > THERMOSTAT_MAX_COOL || value % 100)
+            if (value < THERMOSTAT_MIN_COOL || value > THERMOSTAT_MAX_COOL)
                 return ZCL_STA_INVALID_VALUE;
-            next.temperature = value / 100;
+            /* The AC only supports integer degrees; round 0.5 °C gateway steps. */
+            next.temperature = (value + 50) / 100;
             break;
         }
         case ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE: {
             if (record->dataType != ZCL_DATA_TYPE_ENUM8) return ZCL_STA_INVALID_DATA_TYPE;
-            u8 mode = record->attrData[0];
-            if (mode != THERMOSTAT_MODE_OFF && mode != THERMOSTAT_MODE_COOL)
-                return ZCL_STA_INVALID_VALUE;
-            next.power = mode == THERMOSTAT_MODE_COOL;
-            if (next.power) next.mode = 3; /* TCL112AC cooling mode. */
+            switch (record->attrData[0]) {
+            case THERMOSTAT_MODE_OFF: next.power = FALSE; break;
+            case THERMOSTAT_MODE_AUTO: next.power = TRUE; next.mode = THERMOSTAT_AC_MODE_AUTO; break;
+            case THERMOSTAT_MODE_COOL: next.power = TRUE; next.mode = THERMOSTAT_AC_MODE_COOL; break;
+            case THERMOSTAT_MODE_HEAT: next.power = TRUE; next.mode = THERMOSTAT_AC_MODE_HEAT; break;
+            case THERMOSTAT_MODE_DRY: next.power = TRUE; next.mode = THERMOSTAT_AC_MODE_DRY; break;
+            case THERMOSTAT_MODE_FAN_ONLY: next.power = TRUE; next.mode = THERMOSTAT_AC_MODE_FAN_ONLY; break;
+            default: return ZCL_STA_INVALID_VALUE;
+            }
             writeMode = TRUE;
             break;
         }
@@ -150,9 +171,41 @@ static status_t write_thermostat(const zclWriteRec_t *records, u8 count)
             return ZCL_STA_UNSUPPORTED_ATTRIBUTE;
         }
     }
-    if (writeMode) return svc_ir_apply(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
+    if (writeMode) return svc_ir_request_state(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
     if (!svc_ir_set_temperature(next.temperature)) return ZCL_STA_FAILURE;
     if (!next.power) {
+        sync_ac_state();
+        zb_cluster_report_position();
+    }
+    return ZCL_STA_SUCCESS;
+}
+
+static status_t thermostat_command(zclIncoming_t *command)
+{
+    if (command->addrInfo.dirCluster != ZCL_FRAME_CLIENT_SERVER_DIR) {
+        return ZCL_STA_UNSUP_CLUSTER_COMMAND;
+    }
+    if (command->hdr.cmd != ZCL_CMD_THERMOSTAT_SETPOINT_RAISE_LOWER) {
+        return ZCL_STA_UNSUP_CLUSTER_COMMAND;
+    }
+    if (command->dataLen != 2) {
+        return ZCL_STA_MALFORMED_COMMAND;
+    }
+    if (zb_network_is_resetting() || zb_network_ota_active()) {
+        return ZCL_STA_ACTION_DENIED;
+    }
+    u8 mode = command->pData[0];
+    s8 amount = (s8)command->pData[1];
+    if (mode > ADJUST_HEAT_COOL_SETPOINT) {
+        return ZCL_STA_INVALID_VALUE;
+    }
+    const ir_ac_state_t *state = svc_ir_working_state();
+    s16 setpoint = (s16)state->temperature * 100 + (s16)amount * 10;
+    if (setpoint < THERMOSTAT_MIN_COOL) setpoint = THERMOSTAT_MIN_COOL;
+    if (setpoint > THERMOSTAT_MAX_COOL) setpoint = THERMOSTAT_MAX_COOL;
+    u8 temperature = (u16)((setpoint + 50) / 100);
+    if (!svc_ir_set_temperature(temperature)) return ZCL_STA_FAILURE;
+    if (!state->power) {
         sync_ac_state();
         zb_cluster_report_position();
     }
@@ -169,9 +222,9 @@ static const zclAttrInfo_t irConfigAttrs[] = {
 };
 static status_t write_ir_config(const zclWriteRec_t *records, u8 count)
 {
-    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy())
+    if (zb_network_is_resetting() || zb_network_ota_active())
         return ZCL_STA_ACTION_DENIED;
-    ir_ac_state_t next = *svc_ir_state();
+    ir_ac_state_t next = *svc_ir_working_state();
     for (u8 i = 0; i < count; i++) {
         if (records[i].dataType != ZCL_DATA_TYPE_UINT8) return ZCL_STA_INVALID_DATA_TYPE;
         u8 value = records[i].attrData[0];
@@ -184,7 +237,7 @@ static status_t write_ir_config(const zclWriteRec_t *records, u8 count)
         }
     }
     if (!ir_tcl_valid(&next)) return ZCL_STA_INVALID_VALUE;
-    return svc_ir_apply(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
+    return svc_ir_request_state(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
 }
 
 static void coordinator_destination(epInfo_t *destination)
@@ -239,6 +292,9 @@ static status_t report_thermostat(epInfo_t *destination)
     u8 payload[] = {
         LO_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT),
         HI_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_COOLING_SETPOINT),
+        ZCL_DATA_TYPE_INT16, LO_UINT16(coolingSetpoint), HI_UINT16(coolingSetpoint),
+        LO_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_HEATING_SETPOINT),
+        HI_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_OCCUPIED_HEATING_SETPOINT),
         ZCL_DATA_TYPE_INT16, LO_UINT16(coolingSetpoint), HI_UINT16(coolingSetpoint),
         LO_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE),
         HI_UINT16(ZCL_ATTRID_HVAC_THERMOSTAT_SYS_MODE),
@@ -345,7 +401,7 @@ static status_t switch_command(zclIncoming_t *command)
     if (command->dataLen != 0) {
         return ZCL_STA_MALFORMED_COMMAND;
     }
-    if (zb_network_is_resetting() || zb_network_ota_active() || svc_ir_busy()) {
+    if (zb_network_is_resetting() || zb_network_ota_active()) {
         return ZCL_STA_ACTION_DENIED;
     }
     switch (command->hdr.cmd) {
@@ -377,7 +433,7 @@ af_simple_descriptor_t *zb_cluster_init(u8 initialPosition)
     zcl_registerCluster(APP_ENDPOINT, ZCL_CLUSTER_GEN_ON_OFF, MANUFACTURER_CODE_NONE,
         sizeof(switchAttrs) / sizeof(switchAttrs[0]), switchAttrs, switch_command, NULL);
     if (zcl_registerCluster(APP_ENDPOINT, ZCL_CLUSTER_HAVC_THERMOSTAT, MANUFACTURER_CODE_NONE,
-            sizeof(thermostatAttrs) / sizeof(thermostatAttrs[0]), thermostatAttrs, NULL, NULL) == ZCL_STA_SUCCESS) {
+            sizeof(thermostatAttrs) / sizeof(thermostatAttrs[0]), thermostatAttrs, thermostat_command, NULL) == ZCL_STA_SUCCESS) {
         zcl_findCluster(APP_ENDPOINT, ZCL_CLUSTER_HAVC_THERMOSTAT)->attrWriteHandler = write_thermostat;
     }
     if (zcl_registerCluster(APP_ENDPOINT, IR_CONFIG_CLUSTER, MANUFACTURER_CODE_TELINK,

@@ -5,9 +5,13 @@
 int main(void) {
     ir_ac_state_t s = {1,24,3,0,0};
     uint8_t b[14]; uint16_t d[227];
-    /* Independent known reset state with TCL model bit enabled and checksum updated. */
-    const uint8_t expected[] = {0x23,0xcb,0x26,1,0,0x24,3,7,0x40,0,0,0,0x80,3};
+    /* Domestic TCL remote frame: On, Cool 24C, auto fan, swing off. */
+    const uint8_t expected[] = {0x23,0xcb,0x26,0x01,0x00,0x24,0x03,0x07,0x00,0x00,0x00,0x00,0x00,0x43};
     ir_tcl_encode(&s,b); assert(memcmp(b,expected,14)==0);
+    /* Real domestic TCL remote capture: On, Cool 24C, auto fan, swing on. */
+    s=(ir_ac_state_t){1,24,3,0,1};
+    const uint8_t swing_on[] = {0x23,0xcb,0x26,0x01,0x00,0x24,0x03,0x07,0x38,0x00,0x00,0x00,0x00,0x7b};
+    ir_tcl_encode(&s,b); assert(memcmp(b,swing_on,14)==0);
     unsigned cases=0;
     const uint8_t modes[]={1,2,3,7,8}, fans[]={0,1,2,3,5};
     for (int power=0;power<2;power++) for(int temp=16;temp<=31;temp++)
@@ -17,6 +21,7 @@ int main(void) {
         assert(((b[5]>>2)&1)==power && 31-(b[7]&15)==temp);
         assert((b[6]&15)==modes[mode] && (b[8]&7)==fans[fan]);
         assert(((b[8]>>3)&7)==(swing?7:0));
+        assert((b[8]&0xc0)==0 && b[12]==0);
         unsigned sum=0; for(int i=0;i<13;i++)sum+=b[i]; assert((sum&255)==b[13]);
         assert(ir_tcl_waveform(b,d)==227);
         assert(d[0]==3000 && d[1]==1650 && d[226]==500);

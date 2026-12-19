@@ -4,8 +4,8 @@
 #include "zb/zb_network.h"
 #define APP_NV_AC_STATE 0x30
 static u8 status;
-static ir_ac_state_t current = {0,24,3,0,0}, pending;
-static bool dirty, guard;
+static ir_ac_state_t current = {0,24,3,0,0}, pending, queued;
+static bool dirty, guard, hasQueued;
 static u32 guardStarted;
 static ev_timer_event_t *saveTimer;
 static int32_t save_state(void *arg)
@@ -29,7 +29,7 @@ static void commit_state(const ir_ac_state_t *state)
 void svc_ir_init(void)
 {
     if (ir_busy()) status = 3;
-    ir_init(); guard = FALSE;
+    ir_init(); guard = FALSE; hasQueued = FALSE;
 }
 void svc_ir_restore(void)
 {
@@ -40,6 +40,11 @@ void svc_ir_restore(void)
     /* Restore the commanded state without emitting IR at boot. */
 }
 const ir_ac_state_t *svc_ir_state(void) { return &current; }
+const ir_ac_state_t *svc_ir_working_state(void)
+{
+    if (hasQueued) return &queued;
+    return ir_busy() ? &pending : &current;
+}
 bool svc_ir_apply(const ir_ac_state_t *s)
 {
     if (!ir_tcl_valid(s) || svc_ir_busy()) return FALSE;
@@ -48,20 +53,32 @@ bool svc_ir_apply(const ir_ac_state_t *s)
     if (!ir_send(durations,227)) return FALSE;
     pending = *s; status = 1; return TRUE;
 }
+bool svc_ir_request_state(const ir_ac_state_t *s)
+{
+    if (!ir_tcl_valid(s)) return FALSE;
+    if (svc_ir_busy()) {
+        queued = *s; hasQueued = TRUE;
+        return TRUE;
+    }
+    return svc_ir_apply(s);
+}
 bool svc_ir_request(bool on)
 {
-    ir_ac_state_t next = current; next.power = on; return svc_ir_apply(&next);
+    ir_ac_state_t next = *svc_ir_working_state(); next.power = on;
+    return svc_ir_request_state(&next);
 }
 bool svc_ir_set_temperature(u8 temperature)
 {
-    ir_ac_state_t next = current;
+    ir_ac_state_t next = *svc_ir_working_state();
     next.temperature = temperature;
-    if (!ir_tcl_valid(&next) || svc_ir_busy()) return FALSE;
-    if (next.power) return svc_ir_apply(&next);
-    commit_state(&next);
-    return TRUE;
+    if (!ir_tcl_valid(&next)) return FALSE;
+    if (!next.power && !svc_ir_busy()) {
+        commit_state(&next);
+        return TRUE;
+    }
+    return svc_ir_request_state(&next);
 }
-bool svc_ir_target(void) { return ir_busy() ? pending.power : current.power; }
+bool svc_ir_target(void) { return svc_ir_working_state()->power; }
 bool svc_ir_busy(void) { return ir_busy() || guard; }
 u8 svc_ir_position(void) { return current.power; }
 u8 svc_ir_status(void) { return status; }
@@ -76,6 +93,15 @@ bool svc_ir_poll(void)
         return TRUE;
     }
     if (guard && clock_time_exceed(guardStarted,100000)) guard = FALSE;
+    if (hasQueued && !svc_ir_busy()) {
+        ir_ac_state_t next = queued;
+        if (!next.power) {
+            hasQueued = FALSE;
+            commit_state(&next);
+            return TRUE;
+        }
+        if (svc_ir_apply(&next)) hasQueued = FALSE;
+    }
     /* SDK timers survive retention sleep, unlike raw clock_time() deadlines. */
     if (dirty && !saveTimer) saveTimer = TL_ZB_TIMER_SCHEDULE(save_state,NULL,2000);
     return FALSE;

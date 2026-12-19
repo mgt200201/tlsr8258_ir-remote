@@ -40,7 +40,7 @@ const toThermostat = {
             }
             encoded = value * 100;
         } else {
-            if (value !== 'off' && value !== 'cool') throw new Error('system_mode must be off or cool');
+            if (thermostatModes[value] === undefined) throw new Error('Unsupported system_mode');
             encoded = thermostatModes[value];
         }
         await entity.write(thermostat, {[thermostatAttributes[key]]: encoded});
@@ -72,7 +72,7 @@ export default {
         }, commands: {}, commandsResponse: {},
     }), onOff({configureReporting: false, powerOnBehavior: false})],
     exposes: [
-        e.climate().withSystemMode(['off', 'cool']).withSetpoint('occupied_cooling_setpoint', 16, 31, 1),
+        e.climate().withSystemMode(Object.keys(thermostatModes)).withSetpoint('occupied_cooling_setpoint', 16, 31, 1),
         e.numeric('temperature', ea.ALL).withUnit('°C').withValueMin(16).withValueMax(31).withValueStep(1),
         e.enum('ac_mode', ea.ALL, Object.keys(modes)),
         e.enum('fan_speed', ea.ALL, Object.keys(fans)),

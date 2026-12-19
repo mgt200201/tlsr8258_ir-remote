@@ -1,5 +1,9 @@
-/* TCL112AC reference: IRremoteESP8266 ir_Tcl.h/.cpp, David Conran.
- * See THIRD_PARTY_NOTICES.md. Portable byte masks avoid C bitfield ABI issues. */
+/* TCL 112-bit A/C protocol (TCL112AC family, domestic GYKQ-34/47 remotes).
+ * Frame layout verified against real domestic TCL remote captures:
+ *   23 CB 26 01 00 <0x24 on / 0x20 off> <mode> <31-temp> <fan | swingV<<3> 00 00 00 00 <sum>
+ * Domestic captures keep byte 8 bit 6 and byte 12 bit 7 clear (export
+ * TAC09CHSD remotes set them), so both bits stay 0 here. Portable byte masks
+ * avoid C bitfield ABI issues. */
 #include "ir_tcl.h"
 #include <string.h>
 int ir_tcl_valid(const ir_ac_state_t *s)
@@ -10,10 +14,10 @@ int ir_tcl_valid(const ir_ac_state_t *s)
 }
 void ir_tcl_encode(const ir_ac_state_t *s, uint8_t b[14])
 {
-    static const uint8_t base[14] = {0x23,0xcb,0x26,1,0,0x20,3,7,0x40,0,0,0,0x80,0};
+    static const uint8_t base[14] = {0x23,0xcb,0x26,0x01,0x00,0x20,0x03,0x07,0x00,0x00,0x00,0x00,0x00,0x00};
     memcpy(b, base, 14);
     b[5] |= s->power << 2; b[6] = s->mode; b[7] = 31-s->temperature;
-    b[8] = 0x40 | s->fan | (s->swing ? 0x38 : 0);
+    b[8] = s->fan | (s->swing ? 0x38 : 0);
     b[13] = 0;
     for (uint8_t i = 0; i < 13; i++) b[13] += b[i];
 }
