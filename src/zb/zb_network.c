@@ -6,7 +6,7 @@
 #include "zb_cluster.h"
 #include "zb_network.h"
 
-#define POLL_IDLE_MS 2000
+#define POLL_IDLE_MS 1000
 #define POLL_FAST_MS 250
 #define POLL_FAST_WINDOW_MS 30000
 #define COMMISSION_WINDOW_MS 180000
@@ -191,7 +191,7 @@ static void joined(void)
         ota_queryStart(OTA_QUERY_INTERVAL_SEC);
     }
     zb_cluster_report_position();
-    app_schedule_battery_report();
+    zb_cluster_start_battery_reporting();
 }
 
 static void bdb_initialized(u8 status, u8 hasNetwork)

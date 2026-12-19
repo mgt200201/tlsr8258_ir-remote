@@ -16,6 +16,22 @@ const thermostatAttributes = {
     system_mode: 'systemMode',
 };
 
+const fromBattery = {
+    cluster: 'genPowerCfg',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg) => {
+        const result = {};
+        const {batteryPercentageRemaining, batteryVoltage} = msg.data;
+        if (Number.isInteger(batteryPercentageRemaining) && batteryPercentageRemaining <= 200) {
+            result.battery = Math.round(batteryPercentageRemaining / 2);
+        }
+        if (Number.isInteger(batteryVoltage) && batteryVoltage > 0 && batteryVoltage !== 0xff) {
+            result.voltage = batteryVoltage * 100;
+        }
+        return result;
+    },
+};
+
 const fromThermostat = {
     cluster: thermostat,
     type: ['attributeReport', 'readResponse'],
@@ -81,8 +97,10 @@ export default {
         e.enum('swing', ea.ALL, ['off', 'on']),
         e.enum('ir_tx_status', ea.STATE_GET, ['idle', 'sending', 'sent', 'timeout']),
         e.enum('ac_brand', ea.ALL, Object.keys(brands)),
+        e.battery(),
+        e.batteryVoltage(),
     ],
-    fromZigbee: [fromThermostat, {cluster, type: ['attributeReport', 'readResponse'], convert: (model, msg) => {
+    fromZigbee: [fromBattery, fromThermostat, {cluster, type: ['attributeReport', 'readResponse'], convert: (model, msg) => {
         const result = {};
         for (const [key, attribute] of Object.entries(fields)) {
             if (msg.data[attribute] === undefined) continue;

@@ -8,4 +8,3 @@ typedef enum {
 
 void app_ir_command(app_ir_command_t command);
 void app_refresh_led(void);
-void app_schedule_battery_report(void);
