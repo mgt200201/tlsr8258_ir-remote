@@ -15,6 +15,7 @@
 #define IR_ATTR_FAN 0x1002
 #define IR_ATTR_SWING 0x1003
 #define IR_ATTR_TX_STATUS 0x1004
+#define IR_ATTR_BRAND 0x1005
 #define THERMOSTAT_MODE_OFF 0x00
 #define THERMOSTAT_MODE_AUTO 0x01
 #define THERMOSTAT_MODE_COOL 0x03
@@ -35,7 +36,7 @@
 #endif
 
 static u8 currentPosition;
-static u8 acTemperature, acMode, acFan, acSwing, txStatus;
+static u8 acTemperature, acMode, acFan, acSwing, txStatus, acBrand;
 static s16 coolingSetpoint;
 static u8 systemMode;
 static const s16 localTemperature = -32768; /* ZCL unknown value. */
@@ -110,7 +111,7 @@ static void sync_ac_state(void)
 {
     const ir_ac_state_t *s = svc_ir_state();
     acTemperature = s->temperature; acMode = s->mode;
-    acFan = s->fan; acSwing = s->swing; txStatus = svc_ir_status();
+    acFan = s->fan; acSwing = s->swing; txStatus = svc_ir_status(); acBrand = svc_ir_brand();
     coolingSetpoint = s->temperature * 100;
     systemMode = thermostat_system_mode(s);
 }
@@ -218,6 +219,7 @@ static const zclAttrInfo_t irConfigAttrs[] = {
     {IR_ATTR_FAN, ZCL_DATA_TYPE_UINT8, AC_RW, &acFan},
     {IR_ATTR_SWING, ZCL_DATA_TYPE_UINT8, AC_RW, &acSwing},
     {IR_ATTR_TX_STATUS, ZCL_DATA_TYPE_UINT8, ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, &txStatus},
+    {IR_ATTR_BRAND, ZCL_DATA_TYPE_UINT8, AC_RW, &acBrand},
     {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&clusterRevision},
 };
 static status_t write_ir_config(const zclWriteRec_t *records, u8 count)
@@ -225,19 +227,32 @@ static status_t write_ir_config(const zclWriteRec_t *records, u8 count)
     if (zb_network_is_resetting() || zb_network_ota_active())
         return ZCL_STA_ACTION_DENIED;
     ir_ac_state_t next = *svc_ir_working_state();
+    bool send = FALSE;
+    u8 brand = svc_ir_brand();
     for (u8 i = 0; i < count; i++) {
         if (records[i].dataType != ZCL_DATA_TYPE_UINT8) return ZCL_STA_INVALID_DATA_TYPE;
         u8 value = records[i].attrData[0];
         switch (records[i].attrID) {
-        case IR_ATTR_TEMPERATURE: next.temperature = value; break;
-        case IR_ATTR_MODE: next.mode = value; break;
-        case IR_ATTR_FAN: next.fan = value; break;
-        case IR_ATTR_SWING: next.swing = value; break;
+        case IR_ATTR_TEMPERATURE: next.temperature = value; send = TRUE; break;
+        case IR_ATTR_MODE: next.mode = value; send = TRUE; break;
+        case IR_ATTR_FAN: next.fan = value; send = TRUE; break;
+        case IR_ATTR_SWING: next.swing = value; send = TRUE; break;
+        case IR_ATTR_BRAND: brand = value; break;
         default: return ZCL_STA_UNSUPPORTED_ATTRIBUTE;
         }
     }
-    if (!ir_tcl_valid(&next)) return ZCL_STA_INVALID_VALUE;
-    return svc_ir_request_state(&next) ? ZCL_STA_SUCCESS : ZCL_STA_FAILURE;
+    if (brand != svc_ir_brand()) {
+        if (svc_ir_busy()) return ZCL_STA_ACTION_DENIED;
+        if (!svc_ir_set_brand(brand)) return ZCL_STA_INVALID_VALUE;
+    }
+    if (!send) {
+        sync_ac_state();
+        zb_cluster_report_position();
+        return ZCL_STA_SUCCESS;
+    }
+    if (!ir_protocol_active()->valid(&next)) return ZCL_STA_INVALID_VALUE;
+    if (!svc_ir_request_state(&next)) return ZCL_STA_FAILURE;
+    return ZCL_STA_SUCCESS;
 }
 
 static void coordinator_destination(epInfo_t *destination)
@@ -275,9 +290,9 @@ bool zb_cluster_report_battery(u16 millivolts)
 static void report_ac_config(epInfo_t *destination)
 {
     sync_ac_state();
-    u8 payload[20];
-    const u8 values[] = {acTemperature, acMode, acFan, acSwing, txStatus};
-    for (u8 i = 0; i < 5; i++) {
+    u8 payload[24];
+    const u8 values[] = {acTemperature, acMode, acFan, acSwing, txStatus, acBrand};
+    for (u8 i = 0; i < 6; i++) {
         payload[i*4] = i;
         payload[i*4+1] = 0x10;
         payload[i*4+2] = ZCL_DATA_TYPE_UINT8;

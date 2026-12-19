@@ -24,7 +24,7 @@ make flash DOWNLOAD_PORT=COM3
 
 默认工具链 `C:/TelinkSDK/opt/tc32/bin/tc32`。有线固件 `out/TLSR8258_irRemote.bin` 烧录到 0x00000。首次使用请烧录本工程 BIN。
 
-OTA 复用原实现与双槽布局，厂商码 0x6565，**镜像类型 0x0303**（舵机为 0x0302）。Thermostat 功能自 v1.0.2 / 0x10023001 提供，v1.0.3 补齐全部空调模式与制热设定点，v1.0.4 改用国内 TCL 遥控器 112 位帧格式（适配 KFRd-25GW/EM21+3），v1.0.5 按泰凌 PWM_IR_DMA_FIFO 参考流程修正发射启动时序（去掉多余的 pwm_start），v1.0.6 增加 Thermostat SetpointRaiseLower 命令支持，v1.0.7 / 0x10073001 把发射中/100 ms 帧间隔内到达的遥控请求排队合并，避免连续调温或连发命令被丢弃。OTA 文件位于 out，后续升级递增 APP_BUILD。不要使用舵机 OTA 包。1MiB Flash，固件槽 0x00000 / 0x40000，NV 起始 0x80000。
+OTA 复用原实现与双槽布局，厂商码 0x6565，**镜像类型 0x0303**（舵机为 0x0302）。Thermostat 功能自 v1.0.2 / 0x10023001 提供，v1.0.3 补齐全部空调模式与制热设定点，v1.0.4 改用国内 TCL 遥控器 112 位帧格式（适配 KFRd-25GW/EM21+3），v1.0.5 按泰凌 PWM_IR_DMA_FIFO 参考流程修正发射启动时序（去掉多余的 pwm_start），v1.0.6 增加 Thermostat SetpointRaiseLower 命令支持，v1.0.7 把发射中/100 ms 帧间隔内到达的遥控请求排队合并，避免连续调温或连发命令被丢弃，v1.0.8 抽象多品牌空调协议驱动接口，v1.0.9 / 0x10093001 在私有簇增加品牌选择属性 `0x1005`（默认 TCL，美的/格力 ID 已预留，驱动待实现）。OTA 文件位于 out，后续升级递增 APP_BUILD。不要使用舵机 OTA 包。1MiB Flash，固件槽 0x00000 / 0x40000，NV 起始 0x80000。
 
 ## 配网、按键和指示灯
 
@@ -99,6 +99,7 @@ OTA 复用原实现与双槽布局，厂商码 0x6565，**镜像类型 0x0303**�
 | 0x1002 | fan_speed | auto=0, quiet=1, low=2, medium=3, high=5 |
 | 0x1003 | swing | off=0, on=1 |
 | 0x1004 | ir_tx_status（只读） | idle=0, sending=1, sent=2, timeout=3 |
+| 0x1005 | ac_brand（读写，持久化） | 0=tcl（已实现，默认），1=midea（预留），2=gree（预留） |
 
 通过 `0xFC12` 写入参数会发送包含当前电源状态的完整空调帧。普通 Write Attributes 一次写一个属性，Write Attributes Undivided 可以原子提交多项。
 
@@ -109,9 +110,21 @@ PM_ENABLE=ON，休眠 Zigbee 终端。默认每 2 秒轮询父节点，按键/�
 ## 代码分层与验证
 
 - src/hal/hal_ir：硬件 PWM DMA、停止和超时保护。
-- src/svc/ir_tcl：独立 TCL112AC 帧编码。
-- src/svc/svc_ir：命令状态、持久化、发射服务。
+- src/svc/ir_protocol：协议驱动接口与注册表（`ir_ac_state_t` 统一状态、`ir_protocol_t` 驱动表）。
+- src/svc/ir_tcl：TCL112AC 协议驱动实现。
+- src/svc/svc_ir：命令状态、排队合并、持久化、发射服务。
 - src/zb：复用网络与 OTA，增加红外参数属性。
+
+### 多品牌空调扩展方式
+
+`svc_ir` 和 Zigbee 层只依赖 `ir_protocol.h` 的通用接口，与具体品牌解耦：
+
+- 统一状态 `ir_ac_state_t`：`power`、`temperature`（整数℃）、`mode`（1 制热、2 除湿、3 制冷、7 送风、8 自动）、`fan`（0 自动、1 静音、2 低、3 中、5 高）、`swing`（0 关、1 开）。新增品牌驱动时在驱动内部把该状态映射成自家帧格式，Zigbee 接口和 NV 数据格式不变。
+- 驱动接口 `ir_protocol_t`：`name`、`valid(state)`、`encode(state, frame, max_len)`、`waveform(frame, len, durations, max_count)`，输出从 mark 开始的微秒级 mark/space 数组（最多 254 段，40 万微秒内）。
+- 品牌选择：私有簇 `0xFC12` 属性 `0x1005`（uint8）选择当前品牌，写 `0` 为 TCL（当前唯一可用），`1`/`2` 为美的/格力预留 ID；未注册驱动的品牌写入返回 `INVALID_VALUE`。所选品牌与空调状态一起保存在 NV，上电恢复，并在状态上报中带上 `0x1005`。
+- 品牌私有属性：各品牌的额外参数（如美的的睡眠/强力等）在后续实现时作为 `0xFC12` 的新属性追加，由对应驱动在 `encode()` 中按当前品牌解释；`svc_ir`、`zb_cluster` 的品牌无关流程不需要改。
+- 新增品牌步骤：新建 `src/svc/ir_xxx.c` 实现一个 `const ir_protocol_t ir_protocol_xxx`，在 `ir_protocol.c` 的 `brand_table[]` 中用预留的 `ir_brand_t` ID 登记（并取消注释 extern 声明）；`svc_ir.c`、`zb_cluster.c` 无需修改。
+- 主机测试在 `tools/test_host.py` 中为每个驱动补充已知帧向量、波形和品牌选择用例。
 
 ```powershell
 python tools/test_host.py --cc E:/SoftWare/QT_Creator/Tools/mingw1310_64/bin/gcc.exe

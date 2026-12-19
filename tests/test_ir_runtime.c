@@ -20,11 +20,16 @@ int nv_flashReadNew(int a,int b,int c,int len,u8 *buf) {
     (void)a;(void)b;(void)c;(void)len;(void)buf;return 1;
 }
 int nv_flashWriteNew(int a,int b,int c,int len,u8 *buf) {
-    (void)a;(void)b;assert(c==0x30);assert(len==5);writes++;
+    (void)a;(void)b;assert(c==0x30);assert(len==6);writes++;
     if(nvFailure)return 1;memcpy(&saved,buf,5);return NV_SUCC;
 }
 int main(void) {
     svc_ir_init();svc_ir_restore();assert(!svc_ir_busy()&&mux==AS_GPIO&&output==0&&starts==0);
+    assert(svc_ir_brand()==IR_BRAND_TCL112);
+    assert(svc_ir_set_brand(IR_BRAND_TCL112));
+    assert(!svc_ir_set_brand(IR_BRAND_MIDEA));
+    assert(!svc_ir_set_brand(IR_BRAND_GREE));
+    assert(svc_ir_brand()==IR_BRAND_TCL112);
     assert(!svc_ir_set_temperature(15));
     assert(!svc_ir_set_temperature(32));
     assert(svc_ir_set_temperature(26));

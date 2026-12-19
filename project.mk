@@ -9,6 +9,7 @@ $(OUT_PATH)/$(SRC_PATH)/hal/hal_led.o \
 $(OUT_PATH)/$(SRC_PATH)/hal/hal_ir.o \
 $(OUT_PATH)/$(SRC_PATH)/svc/svc_ir.o \
 $(OUT_PATH)/$(SRC_PATH)/svc/ir_tcl.o \
+$(OUT_PATH)/$(SRC_PATH)/svc/ir_protocol.o \
 $(OUT_PATH)/$(SRC_PATH)/svc/svc_pm.o \
 $(OUT_PATH)/$(SRC_PATH)/zb/zb_cluster.o \
 $(OUT_PATH)/$(SRC_PATH)/zb/zb_network.o

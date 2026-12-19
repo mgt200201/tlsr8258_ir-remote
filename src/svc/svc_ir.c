@@ -3,6 +3,7 @@
 #include "svc_ir.h"
 #include "zb/zb_network.h"
 #define APP_NV_AC_STATE 0x30
+typedef struct { ir_ac_state_t state; u8 brand; } ir_nv_t;
 static u8 status;
 static ir_ac_state_t current = {0,24,3,0,0}, pending, queued;
 static bool dirty, guard, hasQueued;
@@ -13,7 +14,8 @@ static int32_t save_state(void *arg)
     (void)arg;
     if (!dirty) { saveTimer = NULL; return -1; }
     if (svc_ir_busy() || zb_network_ota_active() || zb_network_is_resetting()) return 2000;
-    if (nv_flashWriteNew(1,NV_MODULE_APP,APP_NV_AC_STATE,sizeof(current),(u8 *)&current)!=NV_SUCC)
+    ir_nv_t record = { current, ir_protocol_active_brand() };
+    if (nv_flashWriteNew(1,NV_MODULE_APP,APP_NV_AC_STATE,sizeof(record),(u8 *)&record)!=NV_SUCC)
         return 2000;
     dirty = FALSE; saveTimer = NULL; return -1;
 }
@@ -33,9 +35,19 @@ void svc_ir_init(void)
 }
 void svc_ir_restore(void)
 {
-    ir_ac_state_t saved;
-    if (nv_flashReadNew(1,NV_MODULE_APP,APP_NV_AC_STATE,sizeof(saved),(u8 *)&saved)==NV_SUCC &&
-        ir_tcl_valid(&saved)) current = saved;
+    ir_nv_t record;
+    ir_ac_state_t legacy;
+    if (nv_flashReadNew(1,NV_MODULE_APP,APP_NV_AC_STATE,sizeof(record),(u8 *)&record)==NV_SUCC) {
+        const ir_protocol_t *protocol = ir_protocol_for_brand(record.brand);
+        if (protocol && protocol->valid(&record.state)) {
+            ir_protocol_select_brand(record.brand);
+            current = record.state;
+        }
+    } else if (nv_flashReadNew(1,NV_MODULE_APP,APP_NV_AC_STATE,sizeof(legacy),(u8 *)&legacy)==NV_SUCC &&
+               ir_protocol_active()->valid(&legacy)) {
+        /* Previous 5-byte NV record: keep state, use default brand. */
+        current = legacy;
+    }
     pending = current;
     /* Restore the commanded state without emitting IR at boot. */
 }
@@ -47,15 +59,17 @@ const ir_ac_state_t *svc_ir_working_state(void)
 }
 bool svc_ir_apply(const ir_ac_state_t *s)
 {
-    if (!ir_tcl_valid(s) || svc_ir_busy()) return FALSE;
-    u8 bytes[14]; u16 durations[227];
-    ir_tcl_encode(s,bytes); ir_tcl_waveform(bytes,durations);
-    if (!ir_send(durations,227)) return FALSE;
+    const ir_protocol_t *protocol = ir_protocol_active();
+    if (!protocol->valid(s) || svc_ir_busy()) return FALSE;
+    u8 frame[IR_FRAME_MAX]; u16 durations[IR_DURATION_MAX];
+    u8 frame_len = protocol->encode(s, frame, sizeof(frame));
+    u16 count = frame_len ? protocol->waveform(frame, frame_len, durations, IR_DURATION_MAX) : 0;
+    if (!count || !ir_send(durations, count)) return FALSE;
     pending = *s; status = 1; return TRUE;
 }
 bool svc_ir_request_state(const ir_ac_state_t *s)
 {
-    if (!ir_tcl_valid(s)) return FALSE;
+    if (!ir_protocol_active()->valid(s)) return FALSE;
     if (svc_ir_busy()) {
         queued = *s; hasQueued = TRUE;
         return TRUE;
@@ -71,7 +85,7 @@ bool svc_ir_set_temperature(u8 temperature)
 {
     ir_ac_state_t next = *svc_ir_working_state();
     next.temperature = temperature;
-    if (!ir_tcl_valid(&next)) return FALSE;
+    if (!ir_protocol_active()->valid(&next)) return FALSE;
     if (!next.power && !svc_ir_busy()) {
         commit_state(&next);
         return TRUE;
@@ -82,6 +96,16 @@ bool svc_ir_target(void) { return svc_ir_working_state()->power; }
 bool svc_ir_busy(void) { return ir_busy() || guard; }
 u8 svc_ir_position(void) { return current.power; }
 u8 svc_ir_status(void) { return status; }
+u8 svc_ir_brand(void) { return ir_protocol_active_brand(); }
+bool svc_ir_set_brand(u8 brand)
+{
+    if (!ir_protocol_for_brand(brand) || svc_ir_busy()) return FALSE;
+    if (ir_protocol_active_brand() == brand) return TRUE;
+    ir_protocol_select_brand(brand);
+    dirty = TRUE;
+    if (!saveTimer) saveTimer = TL_ZB_TIMER_SCHEDULE(save_state, NULL, 2000);
+    return TRUE;
+}
 bool svc_ir_poll(void)
 {
     s8 result = ir_poll();

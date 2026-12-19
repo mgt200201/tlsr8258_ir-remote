@@ -7,6 +7,7 @@ const options = {manufacturerCode: 0x6565};
 const modes = {heat: 1, dry: 2, cool: 3, fan_only: 7, auto: 8};
 const fans = {auto: 0, quiet: 1, low: 2, medium: 3, high: 5};
 const fields = {temperature: 'temperature', ac_mode: 'mode', fan_speed: 'fan', swing: 'swing', ir_tx_status: 'txStatus'};
+const brands = {tcl: 0};
 const reverse = (map, value) => Object.keys(map).find((key) => map[key] === value);
 const thermostat = 'hvacThermostat';
 const thermostatModes = {off: 0, auto: 1, cool: 3, heat: 4, fan_only: 7, dry: 8};
@@ -69,6 +70,7 @@ export default {
             fan: {ID: 0x1002, type: Zcl.DataType.UINT8, write: true},
             swing: {ID: 0x1003, type: Zcl.DataType.UINT8, write: true},
             txStatus: {ID: 0x1004, type: Zcl.DataType.UINT8},
+            acBrand: {ID: 0x1005, type: Zcl.DataType.UINT8, write: true},
         }, commands: {}, commandsResponse: {},
     }), onOff({configureReporting: false, powerOnBehavior: false})],
     exposes: [
@@ -78,6 +80,7 @@ export default {
         e.enum('fan_speed', ea.ALL, Object.keys(fans)),
         e.enum('swing', ea.ALL, ['off', 'on']),
         e.enum('ir_tx_status', ea.STATE_GET, ['idle', 'sending', 'sent', 'timeout']),
+        e.enum('ac_brand', ea.ALL, Object.keys(brands)),
     ],
     fromZigbee: [fromThermostat, {cluster, type: ['attributeReport', 'readResponse'], convert: (model, msg) => {
         const result = {};
@@ -87,9 +90,18 @@ export default {
             result[key] = key === 'ac_mode' ? reverse(modes, value) : key === 'fan_speed' ? reverse(fans, value) :
                 key === 'swing' ? (value ? 'on' : 'off') : key === 'ir_tx_status' ? ['idle', 'sending', 'sent', 'timeout'][value] : value;
         }
+        if (msg.data.acBrand !== undefined) {
+            const brand = reverse(brands, msg.data.acBrand);
+            if (brand !== undefined) result.ac_brand = brand;
+        }
         return result;
     }}],
-    toZigbee: [toThermostat, {key: Object.keys(fields), convertSet: async (entity, key, value) => {
+    toZigbee: [toThermostat, {key: ['ac_brand'], convertSet: async (entity, key, value) => {
+        if (brands[value] === undefined) throw new Error('Unsupported ac_brand');
+        await entity.write(cluster, {acBrand: brands[value]}, options);
+        return {};
+    }, convertGet: async (entity, key) => { await entity.read(cluster, ['acBrand'], options); }},
+    {key: Object.keys(fields), convertSet: async (entity, key, value) => {
         if (key === 'ir_tx_status') throw new Error('ir_tx_status is read only');
         let encoded = value;
         if (key === 'temperature') {
